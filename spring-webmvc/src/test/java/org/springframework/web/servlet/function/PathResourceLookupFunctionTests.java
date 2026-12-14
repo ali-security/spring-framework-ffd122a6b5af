@@ -17,13 +17,19 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.web.servlet.handler.PathPatternsTestUtils;
 
@@ -96,10 +102,119 @@ class PathResourceLookupFunctionTests {
 		assertThat(result.get().getFile()).isEqualTo(defaultResource.getFile());
 	}
 
+	@Test  // CVE-2025-41242
+	void fileSystemResourceLocationWithTraversalRevealedByDecodingNonAsciiCharacters(@TempDir Path tempDir) throws Exception {
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path location = Files.createDirectory(tempDir.resolve("static"));
+		Files.write(location.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(location.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(initRequest("GET", "/resources/response.txt"))).isPresent();
+
+		// U+012E and U+012F must not be truncated to '.' and '/' while decoding
+		// the path for the location, after it has passed validation.
+		for (String path : Arrays.asList(
+				"ĮĮįsecret%2Etxt",
+				"sub/../%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt",
+				"sub/%2e%2e/%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt",
+				"sub/%252e%252e/%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt")) {
+
+			Optional<Resource> result = function.apply(initRequest("GET", "/resources/" + path));
+			assertThat(result).as(path).isNotPresent();
+		}
+	}
+
+	@Test  // CVE-2025-41242
+	void fileSystemResourceLocationWithWebInfRevealedByDecodingNonAsciiCharacters(@TempDir Path tempDir) throws Exception {
+		Path location = Files.createDirectory(tempDir.resolve("static"));
+		Files.write(Files.createDirectory(location.resolve("WEB-INF")).resolve("web.xml"),
+				"secret".getBytes(StandardCharsets.UTF_8));
+		Files.write(Files.createDirectory(location.resolve("META-INF")).resolve("secret.txt"),
+				"secret".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(location.toString() + "/"));
+
+		// U+0157 and U+014D must not be truncated to 'W' and 'M' while decoding
+		// the path for the location, after it has passed validation.
+		for (String path : Arrays.asList(
+				"ŗEB-INF/web.xm%6C",
+				"ŗEB-INF%2Fweb.xml",
+				"ōETA-INF/secret.tx%74")) {
+
+			Optional<Resource> result = function.apply(initRequest("GET", "/resources/" + path));
+			assertThat(result).as(path).isNotPresent();
+		}
+	}
+
+	@Test  // CVE-2025-41242
+	void fileSystemResourceLocationWithEncodedNonAsciiFilename(@TempDir Path tempDir) throws Exception {
+		Path location = Files.createDirectory(tempDir.resolve("static"));
+		Path file = location.resolve(" śpřìńġ.txt");
+		Files.write(file, "spring".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(location.toString() + "/"));
+
+		for (String path : Arrays.asList(
+				"%20śpřìńġ.txt",
+				"%20%C5%9Bp%C5%99%C3%AC%C5%84%C4%A1.txt")) {
+
+			Optional<Resource> result = function.apply(initRequest("GET", "/resources/" + path));
+			assertThat(result).as(path).isPresent();
+			assertThat(result.get().getFile()).isEqualTo(file.toFile());
+		}
+	}
+
+	@Test  // CVE-2025-41242
+	void relativePathDecodedForNonUrlResource() {
+		TestClassPathResource location = new TestClassPathResource("org/springframework/web/servlet/function/");
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		function.apply(initRequest("GET", "/resources/T%C5%8Dky%C5%8D"));
+		assertThat(location.getSavedRelativePath()).isEqualTo("Tōkyō");
+
+		function.apply(initRequest("GET", "/resources/%20śpřìńġ"));
+		assertThat(location.getSavedRelativePath()).isEqualTo(" śpřìńġ");
+
+		// U+012E and U+012F must not be truncated to '.' and '/'
+		function.apply(initRequest("GET", "/resources/ĮĮįsecret%2Etxt"));
+		assertThat(location.getSavedRelativePath()).isEqualTo("ĮĮįsecret.txt");
+
+		// U+0157 must not be truncated to 'W'
+		function.apply(initRequest("GET", "/resources/ŗEB-INF/web.xm%6C"));
+		assertThat(location.getSavedRelativePath()).isEqualTo("ŗEB-INF/web.xml");
+	}
+
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
 		return new DefaultServerRequest(
 				PathPatternsTestUtils.initRequest(httpMethod, requestUri, true),
 				Collections.emptyList());
+	}
+
+
+	private static class TestClassPathResource extends ClassPathResource {
+
+		private String relativePath;
+
+
+		public TestClassPathResource(String path) {
+			super(path);
+		}
+
+
+		public String getSavedRelativePath() {
+			return this.relativePath;
+		}
+
+		@Override
+		public Resource createRelative(String relativePath) {
+			this.relativePath = relativePath;
+			return this;
+		}
 	}
 
 }

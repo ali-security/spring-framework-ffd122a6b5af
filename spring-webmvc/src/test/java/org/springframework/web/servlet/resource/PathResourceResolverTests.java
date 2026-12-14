@@ -19,20 +19,26 @@ package org.springframework.web.servlet.resource;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.web.context.support.ServletContextResource;
 import org.springframework.web.testfixture.servlet.MockHttpServletRequest;
 import org.springframework.web.testfixture.servlet.MockServletContext;
+import org.springframework.web.util.ServletRequestPathUtils;
 import org.springframework.web.util.UrlPathHelper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.fail;
 
 /**
@@ -174,6 +180,95 @@ public class PathResourceResolverTests {
 		assertThat(location.getSavedRelativePath()).isEqualTo("%C3%84%20%3B%C3%A4.txt");
 	}
 
+	@Test  // CVE-2025-41242
+	public void relativePathDecodedForNonUrlResource() {
+		TestClassPathResource location = new TestClassPathResource("test/");
+		List<TestClassPathResource> locations = Collections.singletonList(location);
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/");
+		ServletRequestPathUtils.parseAndCache(request);
+
+		this.resolver.resolveResource(request, "T%C5%8Dky%C5%8D", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("Tōkyō");
+
+		this.resolver.resolveResource(request, "/Z%C3%BCrich", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("/Zürich");
+
+		this.resolver.resolveResource(request, "Tōkyō", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("Tōkyō");
+
+		this.resolver.resolveResource(request, "%20’", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo(" ’");
+
+		this.resolver.resolveResource(request, "śpřìńġ", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("śpřìńġ");
+
+		this.resolver.resolveResource(request, "%20śpřìńġ", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo(" śpřìńġ");
+
+		// U+012E and U+012F must not be truncated to '.' and '/'
+		this.resolver.resolveResource(request, "ĮĮįsecret%2Etxt", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("ĮĮįsecret.txt");
+
+		// U+0157 and U+014D must not be truncated to 'W' and 'M'
+		this.resolver.resolveResource(request, "ŗEB-INF/web.xm%6C", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("ŗEB-INF/web.xml");
+
+		this.resolver.resolveResource(request, "ōETA-INF/MANIFEST.M%46", locations, null);
+		assertThat(location.getSavedRelativePath()).isEqualTo("ōETA-INF/MANIFEST.MF");
+	}
+
+	@Test  // CVE-2025-41242
+	public void relativePathWithInvalidEncodedSequenceForNonUrlResource() {
+		TestClassPathResource location = new TestClassPathResource("test/");
+		List<TestClassPathResource> locations = Collections.singletonList(location);
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/");
+		ServletRequestPathUtils.parseAndCache(request);
+
+		assertThatIllegalArgumentException().isThrownBy(() ->
+				this.resolver.resolveResource(request, "foo%2", locations, null));
+		assertThatIllegalArgumentException().isThrownBy(() ->
+				this.resolver.resolveResource(request, "foo%", locations, null));
+		assertThatIllegalArgumentException().isThrownBy(() ->
+				this.resolver.resolveResource(request, "%", locations, null));
+		assertThatIllegalArgumentException().isThrownBy(() ->
+				this.resolver.resolveResource(request, "%zz", locations, null));
+		// Only ASCII hexadecimal digits are accepted in escape sequences
+		assertThatIllegalArgumentException().isThrownBy(() ->
+				this.resolver.resolveResource(request, "%２Ｅ", locations, null));
+	}
+
+	@Test  // CVE-2025-41242
+	public void shouldNotResolveTraversalRevealedByDecodingNonAsciiCharacters(@TempDir Path tempDir) throws Exception {
+		Path location = Files.createDirectories(tempDir.resolve("static"));
+		Files.write(location.resolve("file.txt"), "file".getBytes(StandardCharsets.UTF_8));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		List<Resource> locations = Collections.singletonList(new FileSystemResource(location.toString() + "/"));
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/");
+		ServletRequestPathUtils.parseAndCache(request);
+
+		// U+012E and U+012F must not be truncated to '.' and '/', revealing "../"
+		assertThat(this.resolver.resolveResource(request, "ĮĮįsecret%2Etxt", locations, null)).isNull();
+		assertThat(this.resolver.resolveResource(request, "ĮĮįsecret.tx%74", locations, null)).isNull();
+
+		Resource resource = this.resolver.resolveResource(request, "fil%65.txt", locations, null);
+		assertThat(resource).isNotNull();
+		assertThat(resource.getFile()).isEqualTo(location.resolve("file.txt").toFile());
+	}
+
+	@Test  // CVE-2025-41242
+	public void shouldNotResolveWebInfRevealedByDecodingNonAsciiCharacters(@TempDir Path tempDir) throws Exception {
+		Path location = Files.createDirectories(tempDir.resolve("static"));
+		Path webInf = Files.createDirectories(location.resolve("WEB-INF"));
+		Files.write(webInf.resolve("web.xml"), "secret".getBytes(StandardCharsets.UTF_8));
+		List<Resource> locations = Collections.singletonList(new FileSystemResource(location.toString() + "/"));
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/");
+		ServletRequestPathUtils.parseAndCache(request);
+
+		// U+0157 must not be truncated to 'W', revealing "WEB-INF"
+		assertThat(this.resolver.resolveResource(request, "ŗEB-INF/web.xm%6C", locations, null)).isNull();
+		assertThat(this.resolver.resolveResource(request, "ŗEB-INF%2Fweb.xml", locations, null)).isNull();
+	}
+
 	private Resource getResource(String filePath) {
 		return new ClassPathResource("test/" + filePath, getClass());
 	}
@@ -195,6 +290,28 @@ public class PathResourceResolverTests {
 
 		@Override
 		public Resource createRelative(String relativePath) throws MalformedURLException {
+			this.relativePath = relativePath;
+			return this;
+		}
+	}
+
+
+	private static class TestClassPathResource extends ClassPathResource {
+
+		private String relativePath;
+
+
+		public TestClassPathResource(String path) {
+			super(path, PathResourceResolverTests.class);
+		}
+
+
+		public String getSavedRelativePath() {
+			return this.relativePath;
+		}
+
+		@Override
+		public Resource createRelative(String relativePath) {
 			this.relativePath = relativePath;
 			return this;
 		}
